@@ -11,6 +11,7 @@ FEE_NUM = 997   # 扣除 0.3% 手续费后的有效输入分子
 FEE_DEN = 1000
 
 MAX_BUDGET = 10 ** 12  # 预算上限
+MAX_SWAPS = 10 ** 6    # 一次批量模拟兑换的最大笔数
 
 
 def swap_out(amount_in: int, reserve_in: int, reserve_out: int) -> int:
@@ -123,3 +124,138 @@ def plan_add_liquidity(res_a: int, res_b: int, supply: int, budget: int) -> AddP
         res_b_after=rb + dep_b,
         supply_after=supply + best_m,
     )
+
+
+# ===================== 批量同额 A 换 B(游程压缩) =====================
+#
+# 同额连续兑换的背景:每笔都付固定 a 个 A,第 j 笔(从 0 起)入池前储备为
+#     R_a(j) = R_a0 + j*a
+#     R_b(j) = R_b0 - 前 j 笔兑出 B 之和
+# 兑出量 o_j = floor(eff * R_b(j) / (1000*R_a(j) + eff)),eff = 997*a。
+# 由于 (R_b / R_a) 随笔数单调不增,o_j 也是单调不增的非负整数序列;
+# 连续相同的 o_j 压成一个"游程"。游程数对段长 n 次线性(实测 n=10^6 时
+# 至多数万段,长同值段只有 1 段),因此入账计算量与账目留存量都随段长
+# 次线性增长;按笔号查账用二分,为 O(log 游程数)。
+
+
+def same_out_run_length(res_a: int, res_b: int, amount_in: int, remaining: int) -> int:
+    """从当前储备起,后续兑出量与第一笔相同的连续笔数(1 <= 返回 <= remaining)。
+
+    第一笔兑出 o = floor(eff*R_b / D),D = 1000*R_a + eff,eff = 997*amount_in。
+    再走 j 笔(j >= 0,共 j+1 笔)后仍兑出 o 的充要条件:
+        eff*(R_b - j*o) >= o*(1000*(R_a + j*a) + eff)
+    化简得 j <= (eff*R_b - o*D) / (o*(1000*a + eff));o = 0 时恒成立,
+    整段剩余笔数兑出都是 0。全程整数运算、O(1)。
+    """
+    if remaining <= 0:
+        return 0
+    eff = amount_in * FEE_NUM
+    denom = FEE_DEN * res_a + eff
+    out = (eff * res_b) // denom
+    if out == 0:
+        return remaining
+    j_max = (eff * res_b - out * denom) // (out * (FEE_DEN * amount_in + eff))
+    return min(remaining, j_max + 1)
+
+
+def simulate_batch_swap(res_a: int, res_b: int, amount_in: int,
+                        count: int, min_out: int = None) -> dict:
+    """同额 A 换 B 批量模拟(count 笔,每笔付 amount_in 个 A)。
+
+    - 每笔沿用 swap_out 的手续费/向下取整规则,付出的 A 全额入池、B 出池;
+    - min_out 为 None 或 <= 0 表示不设门槛;否则遇到第一笔兑出 < min_out
+      即停,该笔及其后余单均不成交、不扣 A;
+    - 以游程(连续相同兑出量)压缩留存账目,游程数对 count 次线性。
+
+    返回:
+      输入快照 in_pool / in_a / count / min_out;
+      filled: 实际成交笔数;stopped_at: 停单笔号(1 起,未停为 None);
+      total_in_a / total_out_b: 成交单合计;
+      pool: 全部成交后的池储备;
+      runs: [{"out","length","start","end","cum_out","res_a_after","res_b_after"}],
+            start/end 为 1 起闭区间笔号,cum_out 为截至该段末尾累计兑出 B,
+            res_*_after 为该段最后一笔入账后的两币储备。
+    """
+    if amount_in <= 0 or count <= 0:
+        raise ValueError("兑换额与笔数必须为正整数")
+    ra, rb = res_a, res_b
+    remaining = count
+    eff = amount_in * FEE_NUM
+    runs = []
+    filled = 0
+    total_out = 0
+    stopped_at = None
+
+    while remaining > 0:
+        denom = FEE_DEN * ra + eff
+        out = (eff * rb) // denom
+        if min_out and out < min_out:
+            stopped_at = filled + 1   # 该笔不成交,余单不扣 A
+            break
+        length = same_out_run_length(ra, rb, amount_in, remaining)
+        seg_out = out * length
+        ra += length * amount_in
+        rb -= seg_out
+        filled += length
+        total_out += seg_out
+        runs.append({
+            "out": out,
+            "length": length,
+            "start": filled - length + 1,
+            "end": filled,
+            "cum_out": total_out,
+            "res_a_after": ra,
+            "res_b_after": rb,
+        })
+        remaining -= length
+
+    return {
+        "in_pool": {"res_a": res_a, "res_b": res_b},
+        "in_a": amount_in,
+        "count": count,
+        "min_out": min_out if (min_out and min_out > 0) else None,
+        "filled": filled,
+        "stopped_at": stopped_at,
+        "total_in_a": filled * amount_in,
+        "total_out_b": total_out,
+        "pool": {"res_a": ra, "res_b": rb},
+        "runs": runs,
+    }
+
+
+def query_swap(batch: dict, seq: int) -> dict:
+    """按笔号(1 起)查最近一批中的某笔:兑出 B 与该笔入账后的两币储备。
+
+    游程上二分定位,O(log 游程数);段内储备由段末状态按笔号反推,
+    不展开整段(单段也可覆盖上百万笔)。seq 超出成交范围(含停单笔及其后余单)
+    返回 filled=False(未成交),储备取最后一笔成交后的状态。
+    """
+    if seq <= 0 or seq > batch["count"]:
+        raise ValueError("笔号必须在 1..%d 之间" % batch["count"])
+    runs = batch["runs"]
+    if seq > batch["filled"]:
+        return {
+            "seq": seq,
+            "filled": False,
+            "out_b": None,
+            "res_a_after": batch["pool"]["res_a"],
+            "res_b_after": batch["pool"]["res_b"],
+        }
+    lo, hi = 0, len(runs) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if runs[mid]["end"] >= seq:
+            hi = mid
+        else:
+            lo = mid + 1
+    run = runs[lo]
+    # 段内第 seq 笔入账后 = 段末状态回退(段长 - 段内已成交笔数)笔
+    done_in_run = seq - run["start"] + 1
+    back = run["length"] - done_in_run
+    return {
+        "seq": seq,
+        "filled": True,
+        "out_b": run["out"],
+        "res_a_after": run["res_a_after"] - back * batch["in_a"],
+        "res_b_after": run["res_b_after"] + back * run["out"],
+    }

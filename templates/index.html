@@ -2,14 +2,14 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>单币加流动性(先换后加)</title>
+<title>单币加流动性(先换后加)+ 批量同额兑换模拟</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
-         max-width: 980px; margin: 24px auto; padding: 0 16px; color: #222; }
+         max-width: 1040px; margin: 24px auto; padding: 0 16px; color: #222; }
   h1 { font-size: 22px; } h2 { font-size: 17px; margin-bottom: 8px; }
   fieldset { border: 1px solid #ccc; border-radius: 8px; margin: 14px 0; padding: 14px 16px; }
   legend { font-weight: 600; padding: 0 6px; }
-  label { display: inline-block; width: 220px; margin: 4px 0; }
+  label { display: inline-block; width: 240px; margin: 4px 0; }
   input { width: 220px; padding: 4px 6px; font-family: monospace; }
   button { padding: 6px 18px; margin-top: 8px; cursor: pointer; }
   table { border-collapse: collapse; margin: 8px 0; }
@@ -18,11 +18,13 @@
   .ok { color: #0a7a0a; font-weight: 600; } .bad { color: #b00020; font-weight: 600; }
   .muted { color: #777; font-size: 13px; }
   .err { background: #fdecea; border: 1px solid #f5c6c0; padding: 8px 12px; border-radius: 6px; }
+  .scroll { max-height: 360px; overflow-y: auto; }
 </style>
 </head>
 <body>
 <h1>单币(A)加流动性 —— A/B 恒定乘积池</h1>
-<p class="muted">手续费 0.3%(按有效输入精确计算后向下取整,付出的 A 全额入池);金额均为最小单位整数;A 预算 ≤ 10<sup>12</sup>。</p>
+<p class="muted">手续费 0.3%(按有效输入精确计算后向下取整,付出的 A 全额入池);金额均为最小单位整数;A 预算 ≤ 10<sup>12</sup>。
+批量模拟一次可提交 1..{{ "{:,}".format(max_swaps) }} 笔同额 A 换 B,账目按连续相同兑出量的游程压缩,计算量与留存量随段长次线性增长。</p>
 
 {% if error %}<p class="err">⚠ {{ error }}</p>{% endif %}
 
@@ -70,28 +72,91 @@
     <p class="bad">✘ 预计铸得 {{ "{:,}".format(p.minted) }} &lt; 最低可接受 {{ "{:,}".format(quote.min_lp) }},确认加池将整笔退回</p>
   {% endif %}
 </fieldset>
+{% endif %}
 
 <fieldset>
-  <legend>3. 模拟另一钱包用 A 换 B(改变当前池储备)</legend>
+  <legend>3. 批量同额 A 换 B(1..{{ "{:,}".format(max_swaps) }} 笔,{% if pool %}改变当前池储备{% else %}需先试算建立池子{% endif %})</legend>
+  {% if not pool %}<p class="muted">请先在第 1 步试算建立池子;下表单已预填同额小单样例,试算后即可直接提交。</p>{% endif %}
   <form method="post" action="/simulate">
-    <div><label>他人支付的 A 数量</label><input name="sim_in" value="{{ form.sim_in }}"></div>
-    <button type="submit">模拟兑换</button>
+    <div><label>每笔支付的 A 数量(同额)</label><input name="sim_in" value="{{ form.sim_in }}"></div>
+    <div><label>笔数(默认 1,上限 {{ "{:,}".format(max_swaps) }})</label><input name="sim_count" value="{{ form.sim_count }}"></div>
+    <div><label>最低到手 B(可留空,对每笔生效)</label><input name="sim_min_out" value="{{ form.sim_min_out }}"></div>
+    <button type="submit">批量模拟兑换</button>
   </form>
-  {% if sim %}
+  <p class="muted">第一笔达不到最低到手 B 即停:停单笔及其后余单不成交、不扣 A;确认加池按实际入账后的池储备重算。</p>
+
+  {% if batch %}
+  <h2>最近一批(共 {{ "{:,}".format(batch.count) }} 笔,每笔 {{ "{:,}".format(batch.in_a) }} A{% if batch.min_out %},最低到手 {{ "{:,}".format(batch.min_out) }} B{% endif %})</h2>
+  {% if batch.stopped_at %}
+    <p class="bad">✘ 第 {{ "{:,}".format(batch.stopped_at) }} 笔达不到最低到手 B,已停单;第 {{ "{:,}".format(batch.stopped_at) }}..{{ "{:,}".format(batch.count) }} 笔均未成交、不扣 A。</p>
+  {% else %}
+    <p class="ok">✔ {{ "{:,}".format(batch.filled) }} 笔全部成交。</p>
+  {% endif %}
   <table>
-    <tr><th></th><th>A 储备</th><th>B 储备</th></tr>
-    <tr><td>兑换前</td><td>{{ "{:,}".format(sim.before.res_a) }}</td><td>{{ "{:,}".format(sim.before.res_b) }}</td></tr>
-    <tr><td>兑换后(付 {{ "{:,}".format(sim.in_a) }} A,得 {{ "{:,}".format(sim.out_b) }} B)</td>
-        <td>{{ "{:,}".format(sim.after.res_a) }}</td><td>{{ "{:,}".format(sim.after.res_b) }}</td></tr>
+    <tr><th>成交笔数</th><th>合计扣 A</th><th>合计兑出 B</th><th>入账后 A 储备</th><th>入账后 B 储备</th><th>游程段数</th></tr>
+    <tr>
+      <td>{{ "{:,}".format(batch.filled) }} / {{ "{:,}".format(batch.count) }}</td>
+      <td>{{ "{:,}".format(batch.total_in_a) }}</td>
+      <td>{{ "{:,}".format(batch.total_out_b) }}</td>
+      <td>{{ "{:,}".format(batch.pool.res_a) }}</td>
+      <td>{{ "{:,}".format(batch.pool.res_b) }}</td>
+      <td>{{ "{:,}".format(batch.runs|length) }}</td>
+    </tr>
   </table>
+
+  <h2>游程压缩账(连续相同兑出量合并为一段;页面最多展示前 50 段,全量留存于服务端)</h2>
+  <div class="scroll">
+  <table>
+    <tr><th>笔号区间</th><th>段长(笔)</th><th>每笔兑出 B</th><th>本段兑出 B</th><th>截至段末累计兑出 B</th><th>段末 A 储备</th><th>段末 B 储备</th></tr>
+    {% for r in batch.runs[:50] %}
+    <tr>
+      <td>{{ "{:,}".format(r.start) }}..{{ "{:,}".format(r.end) }}</td>
+      <td>{{ "{:,}".format(r.length) }}</td>
+      <td>{{ "{:,}".format(r.out) }}</td>
+      <td>{{ "{:,}".format(r.out * r.length) }}</td>
+      <td>{{ "{:,}".format(r.cum_out) }}</td>
+      <td>{{ "{:,}".format(r.res_a_after) }}</td>
+      <td>{{ "{:,}".format(r.res_b_after) }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  </div>
+  {% if batch.runs|length > 50 %}<p class="muted">其余 {{ "{:,}".format(batch.runs|length - 50) }} 段未在页面展开,可用下方按笔号查账访问任意一笔。</p>{% endif %}
+
+  <h2>按笔号查账(1..{{ "{:,}".format(batch.count) }})</h2>
+  <form method="post" action="/query">
+    <label style="width:auto">笔号</label><input name="query_seq" style="width:160px" value="">
+    <button type="submit">查该笔</button>
+  </form>
+  {% if query %}
+    {% if query.filled %}
+    <table>
+      <tr><th>笔号</th><th>状态</th><th>兑出 B</th><th>该笔入账后 A 储备</th><th>该笔入账后 B 储备</th></tr>
+      <tr><td>{{ "{:,}".format(query.seq) }}</td><td class="ok">成交</td>
+          <td>{{ "{:,}".format(query.out_b) }}</td>
+          <td>{{ "{:,}".format(query.res_a_after) }}</td>
+          <td>{{ "{:,}".format(query.res_b_after) }}</td></tr>
+    </table>
+    {% else %}
+    <table>
+      <tr><th>笔号</th><th>状态</th><th>兑出 B</th><th>A 储备(最后成交笔后)</th><th>B 储备(最后成交笔后)</th></tr>
+      <tr><td>{{ "{:,}".format(query.seq) }}</td><td class="bad">未成交</td>
+          <td>—</td>
+          <td>{{ "{:,}".format(query.res_a_after) }}</td>
+          <td>{{ "{:,}".format(query.res_b_after) }}</td></tr>
+    </table>
+    {% endif %}
+  {% endif %}
   {% endif %}
 </fieldset>
 
+{% if quote %}
 <fieldset>
   <legend>4. 确认加池(按当时储备重算;沿用试算参数:预算 {{ "{:,}".format(wallet.budget) }},最低份额 {{ "{:,}".format(wallet.min_lp) }})</legend>
   <form method="post" action="/confirm">
     <button type="submit">确认加池</button>
   </form>
+  <p class="muted">加池后上面这批兑换的原账仍保留,可继续按笔号查询。</p>
   {% if actual %}
   {% set q = actual.plan %}
   {% if actual.success %}

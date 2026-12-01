@@ -2,13 +2,16 @@
 
 流程:
 1. 录入两币储备、LP 总份额、A 预算、最低可接受份额(均为正整数,预算 <= 10^12)-> 试算。
-2. 试算后可模拟另一钱包在同池用 A 换 B(会改变当前池储备)。
-3. 确认加池:按当时储备重算最优方案;铸成份额 < 最低可接受份额则整笔退回,
-   池储备和总份额照旧。
+2. 试算后可模拟另一钱包在同池批量同额 A 换 B(一次 1..10^6 笔,默认 1 笔),
+   会改变当前池储备;账目按"连续相同兑出量"游程压缩,计算量/留存量对笔数次线性。
+3. 可按笔号查最近一批的兑出 B 与该笔入账后的两币储备;停单笔及其后余单显示未成交。
+4. 确认加池:按当时储备重算最优方案;铸成份额 < 最低可接受份额则整笔退回,
+   池储备和总份额照旧。已成交批次的原账在加池后仍可查询。
 """
 from flask import Flask, render_template, request
 
-from core import MAX_BUDGET, plan_add_liquidity, swap_out
+from core import (MAX_BUDGET, MAX_SWAPS, plan_add_liquidity,
+                  query_swap, simulate_batch_swap)
 
 app = Flask(__name__)
 
@@ -19,18 +22,21 @@ SAMPLE = {
     "supply": 2_000_000,
     "budget": 100_000,
     "min_lp": 80_000,
-    "sim_in": 200_000,
+    "sim_in": 1_000,        # 每笔支付的 A(同额小单)
+    "sim_count": 100,       # 笔数(1..10^6,默认 1)
+    "sim_min_out": "",      # 最低到手 B,留空表示不设门槛
 }
 
 # ---- 服务端内存状态(离线演示,单进程) ----
-# pool: 当前池子状态(模拟兑换/成功加池都会改变它)
+# pool: 当前池子状态(批量模拟/成功加池都会改变它)
 # wallet: 最近一次试算的钱包参数(确认加池时沿用)
-# quote / sim / actual: 各步骤结果,用于页面展示
+# quote / batch / query / actual: 各步骤结果,用于页面展示
 STATE = {
     "pool": None,      # {"res_a","res_b","supply"}
     "wallet": None,    # {"budget","min_lp"}
     "quote": None,     # 试算结果(含计算时储备)
-    "sim": None,       # 最近一次模拟兑换结果
+    "batch": None,     # 最近一批批量模拟的游程压缩账(core.simulate_batch_swap 返回)
+    "query": None,     # 最近一次按笔号查账结果
     "actual": None,    # 确认加池(实办)结果
     "error": None,     # 校验错误信息
 }
@@ -49,15 +55,25 @@ def parse_positive_int(raw, label, max_value=None):
     return v
 
 
+def parse_optional_positive_int(raw, label):
+    """留空返回 None;否则解析为正整数。"""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    return parse_positive_int(s, label)
+
+
 def render(**extra):
     ctx = {
         "sample": SAMPLE,
         "pool": STATE["pool"],
         "wallet": STATE["wallet"],
         "quote": STATE["quote"],
-        "sim": STATE["sim"],
+        "batch": STATE["batch"],
+        "query": STATE["query"],
         "actual": STATE["actual"],
         "error": STATE["error"],
+        "max_swaps": MAX_SWAPS,
         # 表单回显:优先当前池状态,否则样例
         "form": extra.pop("form", None) or dict(
             res_a=STATE["pool"]["res_a"] if STATE["pool"] else SAMPLE["res_a"],
@@ -66,6 +82,8 @@ def render(**extra):
             budget=STATE["wallet"]["budget"] if STATE["wallet"] else SAMPLE["budget"],
             min_lp=STATE["wallet"]["min_lp"] if STATE["wallet"] else SAMPLE["min_lp"],
             sim_in=SAMPLE["sim_in"],
+            sim_count=SAMPLE["sim_count"],
+            sim_min_out=SAMPLE["sim_min_out"],
         ),
     }
     ctx.update(extra)
@@ -94,7 +112,8 @@ def quote():
 
     STATE["pool"] = {"res_a": res_a, "res_b": res_b, "supply": supply}
     STATE["wallet"] = {"budget": budget, "min_lp": min_lp}
-    STATE["sim"] = None
+    STATE["batch"] = None
+    STATE["query"] = None
     STATE["actual"] = None
 
     plan = plan_add_liquidity(res_a, res_b, supply, budget)
@@ -110,30 +129,63 @@ def quote():
 
 @app.post("/simulate")
 def simulate():
-    """模拟另一钱包在当前池用 A 换 B(改变当前池储备,不影响已展示的试算结果)。"""
+    """批量同额 A 换 B(1..10^6 笔):游程压缩入账,改变当前池储备。
+
+    最低到手 B 留空则不设门槛;否则每笔生效,第一笔达不到门槛即停,
+    该笔及其后余单不扣 A。确认加池时用实际入账后的池储备。
+    """
     STATE["error"] = None
     if STATE["pool"] is None:
         STATE["error"] = "请先试算以建立池子"
         return render(), 400
     try:
-        amount_in = parse_positive_int(request.form.get("sim_in"), "模拟兑换的 A 数量")
+        amount_in = parse_positive_int(request.form.get("sim_in"), "每笔支付的 A 数量")
+        count = parse_positive_int(request.form.get("sim_count"), "笔数", MAX_SWAPS)
+        min_out = parse_optional_positive_int(
+            request.form.get("sim_min_out"), "最低到手 B")
     except ValueError as e:
         STATE["error"] = str(e)
         return render(), 400
 
     pool = STATE["pool"]
-    out = swap_out(amount_in, pool["res_a"], pool["res_b"])
-    before = dict(pool)
-    pool["res_a"] += amount_in          # 付出的 A 全额入池
-    pool["res_b"] -= out
-    STATE["sim"] = {"in_a": amount_in, "out_b": out, "before": before, "after": dict(pool)}
-    STATE["actual"] = None              # 储备变了,之前的实办结果不再适用
+    batch = simulate_batch_swap(
+        pool["res_a"], pool["res_b"], amount_in, count, min_out)
+
+    # 仅成交单入账:停单笔及其后余单不扣 A、不动储备
+    pool["res_a"] = batch["pool"]["res_a"]
+    pool["res_b"] = batch["pool"]["res_b"]
+
+    STATE["batch"] = batch
+    STATE["query"] = None
+    STATE["actual"] = None  # 储备变了,之前的实办结果不再适用
+    return render()
+
+
+@app.post("/query")
+def query():
+    """按笔号查最近一批:兑出 B 与该笔入账后的两币储备;未成交笔显示未成交。"""
+    STATE["error"] = None
+    if STATE["batch"] is None:
+        STATE["error"] = "请先做一次批量模拟兑换"
+        return render(), 400
+    try:
+        seq = parse_positive_int(request.form.get("query_seq"), "笔号")
+        if seq > STATE["batch"]["count"]:
+            raise ValueError(f"笔号不能超过本批笔数 {STATE['batch']['count']}")
+    except ValueError as e:
+        STATE["error"] = str(e)
+        return render(), 400
+
+    STATE["query"] = query_swap(STATE["batch"], seq)
     return render()
 
 
 @app.post("/confirm")
 def confirm():
-    """确认加池:按当时储备重算;达不到最低份额则整笔退回,池储备和总份额照旧。"""
+    """确认加池:按当时储备重算;达不到最低份额则整笔退回,池储备和总份额照旧。
+
+    批量批次的原账(STATE["batch"]/["query"])保留,加池后仍可按笔号查询。
+    """
     STATE["error"] = None
     if STATE["pool"] is None or STATE["wallet"] is None:
         STATE["error"] = "请先试算"
@@ -142,7 +194,7 @@ def confirm():
     pool = STATE["pool"]
     budget = STATE["wallet"]["budget"]
     min_lp = STATE["wallet"]["min_lp"]
-    at = dict(pool)  # 实办时储备
+    at = dict(pool)  # 实办时储备(即批量模拟实际入账后的储备)
 
     plan = plan_add_liquidity(pool["res_a"], pool["res_b"], pool["supply"], budget)
     if plan.minted < min_lp:
