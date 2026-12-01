@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>单币加流动性(先换后加)</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         max-width: 980px; margin: 24px auto; padding: 0 16px; color: #222; }
+  h1 { font-size: 22px; } h2 { font-size: 17px; margin-bottom: 8px; }
+  fieldset { border: 1px solid #ccc; border-radius: 8px; margin: 14px 0; padding: 14px 16px; }
+  legend { font-weight: 600; padding: 0 6px; }
+  label { display: inline-block; width: 220px; margin: 4px 0; }
+  input { width: 220px; padding: 4px 6px; font-family: monospace; }
+  button { padding: 6px 18px; margin-top: 8px; cursor: pointer; }
+  table { border-collapse: collapse; margin: 8px 0; }
+  td, th { border: 1px solid #ddd; padding: 4px 12px; text-align: right; font-family: monospace; }
+  th { background: #f4f4f4; font-family: inherit; }
+  .ok { color: #0a7a0a; font-weight: 600; } .bad { color: #b00020; font-weight: 600; }
+  .muted { color: #777; font-size: 13px; }
+  .err { background: #fdecea; border: 1px solid #f5c6c0; padding: 8px 12px; border-radius: 6px; }
+</style>
+</head>
+<body>
+<h1>单币(A)加流动性 —— A/B 恒定乘积池</h1>
+<p class="muted">手续费 0.3%(按有效输入精确计算后向下取整,付出的 A 全额入池);金额均为最小单位整数;A 预算 ≤ 10<sup>12</sup>。</p>
+
+{% if error %}<p class="err">⚠ {{ error }}</p>{% endif %}
+
+<fieldset>
+  <legend>1. 池子与钱包参数 → 试算</legend>
+  <form method="post" action="/quote">
+    <div><label>A 储备(最小单位)</label><input name="res_a" value="{{ form.res_a }}"></div>
+    <div><label>B 储备(最小单位)</label><input name="res_b" value="{{ form.res_b }}"></div>
+    <div><label>LP 总份额</label><input name="supply" value="{{ form.supply }}"></div>
+    <div><label>A 预算(≤ 10^12)</label><input name="budget" value="{{ form.budget }}"></div>
+    <div><label>最低可接受份额</label><input name="min_lp" value="{{ form.min_lp }}"></div>
+    <button type="submit">试算(以此重置池子)</button>
+  </form>
+</fieldset>
+
+{% if pool %}
+<fieldset>
+  <legend>当前池状态</legend>
+  <table>
+    <tr><th>A 储备</th><th>B 储备</th><th>LP 总份额</th></tr>
+    <tr><td>{{ "{:,}".format(pool.res_a) }}</td><td>{{ "{:,}".format(pool.res_b) }}</td><td>{{ "{:,}".format(pool.supply) }}</td></tr>
+  </table>
+</fieldset>
+{% endif %}
+
+{% if quote %}
+{% set p = quote.plan %}
+<fieldset>
+  <legend>2. 试算结果(计算时储备:A={{ "{:,}".format(quote.at.res_a) }},B={{ "{:,}".format(quote.at.res_b) }},LP={{ "{:,}".format(quote.at.supply) }})</legend>
+  <table>
+    <tr><th></th><th>数量</th></tr>
+    <tr><td>内部兑换:付出 A</td><td>{{ "{:,}".format(p.swap_in_a) }}</td></tr>
+    <tr><td>内部兑换:得到 B</td><td>{{ "{:,}".format(p.swap_out_b) }}</td></tr>
+    <tr><td>投入 A</td><td>{{ "{:,}".format(p.dep_a) }}</td></tr>
+    <tr><td>投入 B</td><td>{{ "{:,}".format(p.dep_b) }}</td></tr>
+    <tr><td>新铸 LP 份额</td><td>{{ "{:,}".format(p.minted) }}</td></tr>
+    <tr><td>余币退回 A</td><td>{{ "{:,}".format(p.refund_a) }}</td></tr>
+    <tr><td>余币退回 B</td><td>{{ "{:,}".format(p.refund_b) }}</td></tr>
+    <tr><td>完成后池储备 A / B</td><td>{{ "{:,}".format(p.res_a_after) }} / {{ "{:,}".format(p.res_b_after) }}</td></tr>
+    <tr><td>完成后 LP 总份额</td><td>{{ "{:,}".format(p.supply_after) }}</td></tr>
+  </table>
+  {% if quote.ok %}
+    <p class="ok">✔ 预计铸得 {{ "{:,}".format(p.minted) }} ≥ 最低可接受 {{ "{:,}".format(quote.min_lp) }}</p>
+  {% else %}
+    <p class="bad">✘ 预计铸得 {{ "{:,}".format(p.minted) }} &lt; 最低可接受 {{ "{:,}".format(quote.min_lp) }},确认加池将整笔退回</p>
+  {% endif %}
+</fieldset>
+
+<fieldset>
+  <legend>3. 模拟另一钱包用 A 换 B(改变当前池储备)</legend>
+  <form method="post" action="/simulate">
+    <div><label>他人支付的 A 数量</label><input name="sim_in" value="{{ form.sim_in }}"></div>
+    <button type="submit">模拟兑换</button>
+  </form>
+  {% if sim %}
+  <table>
+    <tr><th></th><th>A 储备</th><th>B 储备</th></tr>
+    <tr><td>兑换前</td><td>{{ "{:,}".format(sim.before.res_a) }}</td><td>{{ "{:,}".format(sim.before.res_b) }}</td></tr>
+    <tr><td>兑换后(付 {{ "{:,}".format(sim.in_a) }} A,得 {{ "{:,}".format(sim.out_b) }} B)</td>
+        <td>{{ "{:,}".format(sim.after.res_a) }}</td><td>{{ "{:,}".format(sim.after.res_b) }}</td></tr>
+  </table>
+  {% endif %}
+</fieldset>
+
+<fieldset>
+  <legend>4. 确认加池(按当时储备重算;沿用试算参数:预算 {{ "{:,}".format(wallet.budget) }},最低份额 {{ "{:,}".format(wallet.min_lp) }})</legend>
+  <form method="post" action="/confirm">
+    <button type="submit">确认加池</button>
+  </form>
+  {% if actual %}
+  {% set q = actual.plan %}
+  {% if actual.success %}
+    <p class="ok">✔ 实办成功(实办时储备:A={{ "{:,}".format(actual.at.res_a) }},B={{ "{:,}".format(actual.at.res_b) }},LP={{ "{:,}".format(actual.at.supply) }})</p>
+    <table>
+      <tr><th></th><th>数量</th></tr>
+      <tr><td>内部兑换:付出 A</td><td>{{ "{:,}".format(q.swap_in_a) }}</td></tr>
+      <tr><td>内部兑换:得到 B</td><td>{{ "{:,}".format(q.swap_out_b) }}</td></tr>
+      <tr><td>投入 A</td><td>{{ "{:,}".format(q.dep_a) }}</td></tr>
+      <tr><td>投入 B</td><td>{{ "{:,}".format(q.dep_b) }}</td></tr>
+      <tr><td>新铸 LP 份额</td><td>{{ "{:,}".format(q.minted) }}</td></tr>
+      <tr><td>余币退回 A</td><td>{{ "{:,}".format(actual.refund_a) }}</td></tr>
+      <tr><td>余币退回 B</td><td>{{ "{:,}".format(actual.refund_b) }}</td></tr>
+      <tr><td>完成后池储备 A / B</td><td>{{ "{:,}".format(actual.pool.res_a) }} / {{ "{:,}".format(actual.pool.res_b) }}</td></tr>
+      <tr><td>完成后 LP 总份额</td><td>{{ "{:,}".format(actual.pool.supply) }}</td></tr>
+    </table>
+  {% else %}
+    <p class="bad">✘ 实办失败:按当时储备重算仅可铸 {{ "{:,}".format(q.minted) }} &lt; 最低可接受 {{ "{:,}".format(actual.min_lp) }},
+       整笔退回 {{ "{:,}".format(actual.refund_a) }} A,池储备和总份额照旧
+       (A={{ "{:,}".format(actual.pool.res_a) }},B={{ "{:,}".format(actual.pool.res_b) }},LP={{ "{:,}".format(actual.pool.supply) }})。</p>
+  {% endif %}
+  {% endif %}
+</fieldset>
+{% endif %}
+
+</body>
+</html>
